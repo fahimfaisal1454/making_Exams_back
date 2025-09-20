@@ -5,7 +5,7 @@ from .views import (
     ClassNameViewSet, 
     PeriodViewSet, ClassroomViewSet, TimetableEntryViewSet,
     ExamRoutineViewSet, SyllabusViewSet, ResultViewSet, RoutineViewSet,
-    GalleryItemViewSet, AttendanceViewSet
+    GalleryItemViewSet, AttendanceViewSet,GradeScaleViewSet, ExamSchemeViewSet, ExamViewSet, MarksViewSet, MyResultsViewSet
 )
 
 router = DefaultRouter()
@@ -28,6 +28,14 @@ router.register(r"results", ResultViewSet, basename="result")
 router.register(r"routines", RoutineViewSet, basename="routine")
 router.register(r"gallery", GalleryItemViewSet, basename="gallery")
 router.register(r"attendance", AttendanceViewSet, basename="attendance")
+
+# Grading and Exams
+
+router.register(r"grade-scales", GradeScaleViewSet, basename="grade-scale")
+router.register(r"exam-schemes", ExamSchemeViewSet, basename="exam-scheme")
+router.register(r"exams", ExamViewSet, basename="exam")
+router.register(r"grades", MarksViewSet, basename="grade")
+router.register(r"grades/my", MyResultsViewSet, basename="my-grades")
 
 urlpatterns = [
     path("", include(router.urls)),

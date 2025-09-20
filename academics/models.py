@@ -1,6 +1,7 @@
 from django.db import models
 from django.db.models import Q
 from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator, MaxValueValidator
 from django.conf import settings
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -242,3 +243,137 @@ class AttendanceRecord(models.Model):
 
     def __str__(self):
         return f"{self.date} • {self.timetable} • {self.student} • {self.status}"
+
+
+# ---------- GRADING (Bangladesh 5-point & Exams) ----------─────────────────────────────
+
+class GradeScale(models.Model):
+    """
+    A named scale (e.g., 'BD 5-point') that contains bands.
+    Make one 'active' scale; we snapshot bands on MarkEntry to keep history stable.
+    """
+    name = models.CharField(max_length=100, unique=True)
+    is_active = models.BooleanField(default=False)  # only one should be active
+
+    class Meta:
+        ordering = ["-is_active", "name"]
+
+    def save(self, *args, **kwargs):
+        if self.is_active:
+            GradeScale.objects.exclude(pk=self.pk).update(is_active=False)
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name}{' (active)' if self.is_active else ''}"
+
+
+class GradeBand(models.Model):
+    """
+    One band inside a scale.
+    min_percent is inclusive, max_percent inclusive.
+    """
+    scale = models.ForeignKey(GradeScale, on_delete=models.CASCADE, related_name="bands")
+    min_percent = models.DecimalField(max_digits=5, decimal_places=2,
+                                      validators=[MinValueValidator(0), MaxValueValidator(100)])
+    max_percent = models.DecimalField(max_digits=5, decimal_places=2,
+                                      validators=[MinValueValidator(0), MaxValueValidator(100)])
+    letter = models.CharField(max_length=3)   # A+, A, A-, ...
+    gp = models.DecimalField(max_digits=3, decimal_places=2)  # 5.00 .. 0.00
+    order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-min_percent", "order"]
+        constraints = [
+            models.UniqueConstraint(fields=["scale", "letter"], name="uniq_scale_letter"),
+        ]
+
+    def __str__(self):
+        return f"{self.scale.name}: {self.letter} ({self.min_percent}-{self.max_percent}) => {self.gp}"
+
+
+class ExamScheme(models.Model):
+    """
+    Exam types per class (for the year embedded in ClassName).
+    Example: 'Class Test', 'First Term', 'Half Yearly', 'Final'.
+    """
+    class_name = models.ForeignKey("master.ClassName", on_delete=models.CASCADE, related_name="exam_schemes")
+    name = models.CharField(max_length=100)
+    order = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        unique_together = (("class_name", "name"),)
+        ordering = ["class_name__year", "class_name__name", "order", "name"]
+
+    def __str__(self):
+        return f"{self.class_name.name} [{self.class_name.year}] • {self.name}"
+
+
+class Exam(models.Model):
+    """
+    A concrete exam happening (e.g., 'Half Yearly 2025') for a class.
+    Teachers post marks against this per section/subject/student.
+    """
+    class_name = models.ForeignKey("master.ClassName", on_delete=models.CASCADE, related_name="exams")
+    scheme = models.ForeignKey(ExamScheme, on_delete=models.PROTECT, related_name="exams")
+    label = models.CharField(max_length=120, help_text="Visible label e.g. 'Half Yearly 2025'")
+    is_published = models.BooleanField(default=False)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (("class_name", "label"),)
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.label} • {self.class_name.name} [{self.class_name.year}]"
+
+
+class MarkEntry(models.Model):
+    """
+    A single student's mark for a subject within an exam.
+    We snapshot the letter/gp at save-time using the active GradeScale.
+    """
+    exam = models.ForeignKey(Exam, on_delete=models.CASCADE, related_name="marks")
+    class_name = models.ForeignKey("master.ClassName", on_delete=models.CASCADE)   # duplicate for faster queries
+    section = models.ForeignKey("master.Section", on_delete=models.CASCADE)
+    subject = models.ForeignKey("master.Subject", on_delete=models.CASCADE)
+    student = models.ForeignKey("people.Student", on_delete=models.CASCADE)
+    teacher = models.ForeignKey("people.Teacher", on_delete=models.SET_NULL, null=True, blank=True)
+
+    score = models.DecimalField(max_digits=6, decimal_places=2,
+                                validators=[MinValueValidator(0), MaxValueValidator(100)])
+    letter = models.CharField(max_length=3)                    # snapshot
+    gp = models.DecimalField(max_digits=3, decimal_places=2)   # snapshot
+    scale_name = models.CharField(max_length=100)              # snapshot (for audit)
+    entered_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (("exam", "student", "subject"),)
+        indexes = [models.Index(fields=["exam", "student"]), models.Index(fields=["exam", "class_name", "section"])]
+
+    def __str__(self):
+        return f"{self.student} • {self.subject.name} • {self.letter} ({self.score})"
+
+    # --- grading logic
+    @staticmethod
+    def _active_scale():
+        return GradeScale.objects.filter(is_active=True).prefetch_related("bands").first()
+
+    @staticmethod
+    def _calc_letter_gp(score):
+        scale = MarkEntry._active_scale()
+        if not scale:
+            raise ValidationError("No active grade scale configured.")
+        # choose the first band where score falls in [min, max]
+        for b in sorted(scale.bands.all(), key=lambda x: float(x.min_percent), reverse=True):
+            if float(score) >= float(b.min_percent) and float(score) <= float(b.max_percent):
+                return (b.letter, b.gp, scale.name)
+        # fallback: lowest band
+        last = min(scale.bands.all(), key=lambda x: float(x.min_percent))
+        return (last.letter, last.gp, scale.name)
+
+    def save(self, *args, **kwargs):
+        # compute letter/gp snapshot before saving
+        self.letter, self.gp, self.scale_name = self._calc_letter_gp(self.score)
+        return super().save(*args, **kwargs)

@@ -1,19 +1,25 @@
 from rest_framework import viewsets, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, IsAdminUser
 from django_filters.rest_framework import DjangoFilterBackend
 from django.core.exceptions import FieldError
 from .models import (
     Period, Classroom, TimetableEntry,
-    ExamRoutine, Syllabus, Result, Routine, GalleryItem, AttendanceRecord
+    ExamRoutine, Syllabus, Result, Routine, GalleryItem, AttendanceRecord,
+    GradeScale, GradeBand, ExamScheme, Exam, MarkEntry,
 )
 from .serializers import (
     PeriodSerializer, ClassroomSerializer, TimetableEntrySerializer,
     ExamRoutineSerializer, SyllabusSerializer, ResultSerializer, RoutineSerializer,
-    GalleryItemSerializer, AttendanceRecordSerializer
+    GalleryItemSerializer, AttendanceRecordSerializer,
+     GradeScaleSerializer,         # <-- THIS is the missing import
+    ExamSchemeSerializer,
+    ExamSerializer,
+    MarkEntrySerializer,
+    MarksRosterPayload,           # if you use the roster POST payload
 )
-from master.models import ClassName, Subject
+from master.models import ClassName, Subject, ClassSubject 
 from people.models import Student, Teacher
 from django.utils.dateparse import parse_date
 from calendar import monthrange
@@ -429,3 +435,215 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             "month": start.month, "year": start.year,
         }
         return Response({"meta": meta, "students": out}, status=200)
+    
+    # ---------- GradeScale ----------
+class GradeScaleViewSet(viewsets.ModelViewSet):
+    """
+    Manage grading scales. Make one active.
+    POST a BD 5-point default is shown in docs.
+    """
+    queryset = GradeScale.objects.prefetch_related("bands").all()
+    serializer_class = GradeScaleSerializer
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+    # ---------- Exam Scheme & Exam ----------
+class ExamSchemeViewSet(viewsets.ModelViewSet):
+    queryset = ExamScheme.objects.select_related("class_name").all()
+    serializer_class = ExamSchemeSerializer
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+class ExamViewSet(viewsets.ModelViewSet):
+    queryset = Exam.objects.select_related("class_name","scheme").all()
+    serializer_class = ExamSerializer
+    permission_classes = [IsAuthenticated]
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAuthenticated, IsAdminUser])
+    def publish(self, request, pk=None):
+        exam = self.get_object()
+        exam.is_published = True
+        exam.save()
+        return Response({"ok": True, "published": True})
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAuthenticated, IsAdminUser])
+    def unpublish(self, request, pk=None):
+        exam = self.get_object()
+        exam.is_published = False
+        exam.save()
+        return Response({"ok": True, "published": False})
+
+# ---------- Marks (teacher roster similar to Attendance) ----------
+class MarksViewSet(viewsets.ModelViewSet):
+    queryset = (MarkEntry.objects
+        .select_related("exam","class_name","section","subject","student","teacher")
+        .all()
+    )
+    serializer_class = MarkEntrySerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        q = self.request.query_params
+        if q.get("exam_id"):
+            qs = qs.filter(exam_id=q["exam_id"])
+        if q.get("class_id") or q.get("class_name"):
+            qs = qs.filter(class_name_id=q.get("class_id") or q.get("class_name"))
+        if q.get("section_id") or q.get("section"):
+            qs = qs.filter(section_id=q.get("section_id") or q.get("section"))
+        if q.get("subject_id") or q.get("subject"):
+            qs = qs.filter(subject_id=q.get("subject_id") or q.get("subject"))
+
+        # teachers see their own by default
+        teacher = Teacher.objects.filter(user=self.request.user).first()
+        if teacher and not self.request.user.is_superuser:
+            qs = qs.filter(teacher=teacher)
+        return qs
+
+    @action(detail=False, methods=["get"], url_path="roster")
+    def roster_get(self, request):
+        """
+        GET /grades/roster/?exam_id=&class_id=&section_id=&subject_id=
+        Returns list of students with existing marks (if any).
+        Only the assigned teacher (via ClassSubject) or admin can access.
+        """
+        q = request.query_params
+        try:
+            exam_id = int(q.get("exam_id" , ""))
+            class_id = int(q.get("class_id", ""))
+            section_id = int(q.get("section_id", ""))
+            subject_id = int(q.get("subject_id", ""))
+        except ValueError:
+            return Response({"detail":"exam_id, class_id, section_id, subject_id are required."}, status=400)
+
+        exam = Exam.objects.select_related("class_name").filter(id=exam_id, class_name_id=class_id).first()
+        if not exam:
+            return Response({"detail":"Invalid exam or class."}, status=404)
+
+        # auth check via ClassSubject
+        teacher = Teacher.objects.filter(user=request.user).first()
+        if not request.user.is_superuser:
+            from master.models import ClassSubject
+            if not teacher:
+                return Response({"detail":"Not allowed."}, status=403)
+            ok = ClassSubject.objects.filter(
+                class_name_id=class_id, section_id=section_id, subject_id=subject_id, teacher=teacher
+            ).exists()
+            if not ok:
+                return Response({"detail":"Not allowed."}, status=403)
+
+        # fetch students for the section
+        students = Student.objects.filter(class_name_id=class_id, section_id=section_id).order_by("roll_number","id")
+        existing = { (m.student_id): m for m in MarkEntry.objects.filter(
+            exam_id=exam_id, class_name_id=class_id, section_id=section_id, subject_id=subject_id
+        )}
+
+        rows = []
+        for s in students:
+            m = existing.get(s.id)
+            rows.append({
+                "student": s.id,
+                "student_name": str(s),
+                "score": float(getattr(m, "score", 0)),
+                "letter": getattr(m, "letter", ""),
+                "gp": float(getattr(m, "gp", 0)) if m else 0.0,
+                "mark_id": getattr(m, "id", None),
+            })
+
+        return Response({
+            "exam": {"id": exam.id, "label": exam.label, "published": exam.is_published},
+            "class_id": class_id, "section_id": section_id, "subject_id": subject_id,
+            "rows": rows
+        })
+
+    @action(detail=False, methods=["post"], url_path="roster")
+    def roster_post(self, request):
+        """
+        POST /grades/roster/
+        {
+          exam_id, class_id, section_id, subject_id,
+          rows: [{student, score, mark_id?}]
+        }
+        """
+        payload = MarksRosterPayload(data=request.data)
+        payload.is_valid(raise_exception=True)
+        d = payload.validated_data
+
+        exam = Exam.objects.select_related("class_name").filter(id=d["exam_id"], class_name_id=d["class_id"]).first()
+        if not exam:
+            return Response({"detail":"Invalid exam or class."}, status=404)
+        if exam.is_published and not request.user.is_superuser:
+            return Response({"detail":"Exam already published; cannot modify."}, status=403)
+
+        teacher = Teacher.objects.filter(user=request.user).first()
+        # auth via ClassSubject
+        from master.models import ClassSubject
+        if not request.user.is_superuser:
+            ok = ClassSubject.objects.filter(
+                class_name_id=d["class_id"], section_id=d["section_id"],
+                subject_id=d["subject_id"], teacher=teacher
+            ).exists()
+            if not ok:
+                return Response({"detail":"Not allowed."}, status=403)
+
+        created, updated = 0, 0
+        with transaction.atomic():
+            for r in d["rows"]:
+                defaults = {
+                    "score": r["score"],
+                    "teacher": teacher,
+                    "class_name_id": d["class_id"],
+                    "section_id": d["section_id"],
+                    "subject_id": d["subject_id"],
+                }
+                if r.get("mark_id"):
+                    # update existing
+                    obj = MarkEntry.objects.filter(id=r["mark_id"], exam=exam).first()
+                    if obj:
+                        for k,v in defaults.items():
+                            setattr(obj, k, v)
+                        obj.save()
+                        updated += 1
+                else:
+                    MarkEntry.objects.create(exam=exam, student_id=r["student"], **defaults)
+                    created += 1
+
+        return Response({"ok": True, "created": created, "updated": updated})
+
+
+# ---------- Student self view ----------
+class MyResultsViewSet(viewsets.ViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def list(self, request):
+        """
+        GET /grades/my/?exam_id=<id>
+        Returns subject-wise entries and average GPA for the authenticated student.
+        Only visible if the exam is published.
+        """
+        student = Student.objects.filter(user=request.user).first()
+        if not student:
+            return Response([], status=200)
+
+        exam_id = request.query_params.get("exam_id")
+        if not exam_id:
+            return Response({"detail":"exam_id is required."}, status=400)
+
+        exam = Exam.objects.filter(id=exam_id).first()
+        if not exam or not exam.is_published:
+            return Response({"detail":"Not available."}, status=404)
+
+        qs = MarkEntry.objects.filter(exam_id=exam_id, student=student).select_related("subject")
+        subjects = [{
+            "subject": m.subject.name,
+            "score": m.score,
+            "letter": m.letter,
+            "gp": m.gp,
+        } for m in qs]
+
+        avg = qs.aggregate(gpa=Avg("gp"))["gpa"] or 0
+        data = {
+            "exam": exam.label,
+            "published": exam.is_published,
+            "subjects": subjects,
+            "gpa": round(avg, 2),
+        }
+        return Response(data)

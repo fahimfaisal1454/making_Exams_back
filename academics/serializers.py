@@ -4,12 +4,13 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 
 from .models import (
     Period, Classroom, TimetableEntry,
-    ExamRoutine, Syllabus, Result, Routine, GalleryItem, AttendanceRecord
+    ExamRoutine, Syllabus, Result, Routine, GalleryItem, AttendanceRecord,
+    GradeScale, GradeBand, ExamScheme, Exam, MarkEntry
 )
 from master.models import ClassName, Section, Subject
 
 # If your Teacher model lives elsewhere, update the dotted path below.
-from people.models import Teacher
+from people.models import Teacher, Student
 
 
 
@@ -155,3 +156,101 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data["marked_by"] = self.context["request"].user
         return super().create(validated_data)
+    
+    # ---------- Grade Scale ----------
+class GradeBandSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = GradeBand
+        fields = ["id", "min_percent", "max_percent", "letter", "gp", "order"]
+
+class GradeScaleSerializer(serializers.ModelSerializer):
+    bands = GradeBandSerializer(many=True)
+
+    class Meta:
+        model = GradeScale
+        fields = ["id", "name", "is_active", "bands"]
+
+    def create(self, validated_data):
+        bands = validated_data.pop("bands", [])
+        scale = GradeScale.objects.create(**validated_data)
+        for b in bands:
+            GradeBand.objects.create(scale=scale, **b)
+        return scale
+
+    def update(self, instance, validated_data):
+        bands = validated_data.pop("bands", None)
+        instance = super().update(instance, validated_data)
+        if bands is not None:
+            instance.bands.all().delete()
+            for b in bands:
+                GradeBand.objects.create(scale=instance, **b)
+        return instance
+# ---------- Exams ----------
+class ExamSchemeSerializer(serializers.ModelSerializer):
+    class_label = serializers.CharField(source="class_name.__str__", read_only=True)
+
+    class Meta:
+        model = ExamScheme
+        fields = ["id", "class_name", "class_label", "name", "order", "is_active"]
+
+class ExamSerializer(serializers.ModelSerializer):
+    class_label = serializers.CharField(source="class_name.__str__", read_only=True)
+    scheme_name = serializers.CharField(source="scheme.name", read_only=True)
+
+    class Meta:
+        model = Exam
+        fields = ["id", "class_name", "class_label", "scheme", "scheme_name", "label", "is_published", "created_at"]
+# ---------- Marks ----------
+class MarkEntrySerializer(serializers.ModelSerializer):
+    student_name = serializers.CharField(source="student.full_name", read_only=True)
+    subject_name = serializers.CharField(source="subject.name", read_only=True)
+    teacher_name = serializers.CharField(source="teacher.full_name", read_only=True)
+
+    class Meta:
+        model = MarkEntry
+        fields = [
+            "id","exam","class_name","section","subject","student","teacher",
+            "score","letter","gp","scale_name","entered_at",
+            "student_name","subject_name","teacher_name",
+        ]
+        read_only_fields = ["letter","gp","scale_name","entered_at"]
+
+    def validate(self, attrs):
+        req = self.context["request"]
+        teacher = Teacher.objects.filter(user=req.user).first()
+        # teacher can only submit for their assigned ClassSubject (if not admin)
+        if not req.user.is_superuser and teacher:
+            class_id = attrs.get("class_name") or self.instance.class_name
+            section = attrs.get("section") or self.instance.section
+            subject = attrs.get("subject") or self.instance.subject
+            from master.models import ClassSubject
+            ok = ClassSubject.objects.filter(
+                class_name=class_id, section=section, subject=subject, teacher=teacher
+            ).exists()
+            if not ok:
+                raise serializers.ValidationError("You are not assigned to this class/section/subject.")
+        return attrs
+# roster in/out payloads
+class MarksRosterRow(serializers.Serializer):
+    student = serializers.IntegerField()
+    score = serializers.DecimalField(max_digits=6, decimal_places=2)
+    mark_id = serializers.IntegerField(required=False, allow_null=True)
+
+class MarksRosterPayload(serializers.Serializer):
+    exam_id = serializers.IntegerField()
+    class_id = serializers.IntegerField()
+    section_id = serializers.IntegerField()
+    subject_id = serializers.IntegerField()
+    rows = serializers.ListField(child=MarksRosterRow(), allow_empty=False)
+# ---------- Student view serializer ----------
+class StudentExamRowSerializer(serializers.Serializer):
+    subject = serializers.CharField()
+    score = serializers.DecimalField(max_digits=6, decimal_places=2)
+    letter = serializers.CharField()
+    gp = serializers.DecimalField(max_digits=3, decimal_places=2)
+
+class StudentExamReportSerializer(serializers.Serializer):
+    exam = serializers.CharField()
+    published = serializers.BooleanField()
+    subjects = StudentExamRowSerializer(many=True)
+    gpa = serializers.DecimalField(max_digits=4, decimal_places=2)
